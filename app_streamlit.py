@@ -78,10 +78,10 @@ IMPORTS = {
                             'File SC: hanya creator WEI (ada di roster bulan itu) yang dimasukkan; '
                             'Cussons juga melewati produk pertama yang TIDAK BISA DIAMBIL (tab Product Bank Status); '
                             'brand lain lewat kotak Exclude produk.'),
-    'Raw SV TAP': dict(sub='dari file TAP_GMV SV (CSV)', module='import_raw_sv_tap_cussons', types=['csv', 'xlsx'],
-                       auto_brand=True, zip_only=False, only=('CUSSONS',),
+    'Raw SV TAP': dict(sub='dari file Custom Report video (CSV)', module='import_raw_sv_tap_cussons', types=['csv', 'xlsx'],
+                       auto_brand=False, zip_only=False, only=('CUSSONS',),
                        note='Baris dengan GMV / order video ditambah ke tab "Raw SV TAP" (kolom A-T; Kategori Hair Care '
-                            'dihitung rumus sheet). Baris yang Date + Creator + Product ID-nya sudah ada dilewati.'),
+                            'dihitung rumus sheet). Baris yang Date + Creator + Product ID + Video ID-nya sudah ada dilewati.'),
 }
 TARGET_ID_MODULES = ('import_live_streaming_unified', 'import_video_bank_unified')
 

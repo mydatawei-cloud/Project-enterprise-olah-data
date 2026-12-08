@@ -1,9 +1,9 @@
 """Import file TAP_GMV SV Cussons (CSV / xlsx, level produk per creator per hari) ke tab "Raw SV TAP".
 
 Kolom tujuan A-T diisi dari file; kolom U (Kategori Hair Care) = ARRAYFORMULA di sheet, tidak disentuh.
-Kolom yang tidak ada di file (Video ID, Video name, Post time, Duration, Video product RPM) dikosongkan.
+Sumber: Custom Report TikTok (Campaign/Creator/Product/Shop/Video), satu baris per tanggal-creator-produk-video.
 Hanya baris yang punya GMV / order video (Affiliate video-attributed GMV atau Affiliate video orders > 0).
-Baris yang kuncinya (Date, Creator name, Product ID) sudah ada di tab dilewati, jadi aman di-import ulang.
+Baris yang kuncinya (Date, Creator name, Product ID, Video ID) sudah ada di tab dilewati, jadi aman di-import ulang.
 """
 
 import csv
@@ -36,23 +36,24 @@ TARGET_COLUMNS = [
     ('Shop code', 'Shop code'),
     ('Shop ID', 'Shop ID'),
     ('Shop name', 'Shop name'),
-    ('Video ID', None),
-    ('Video name', None),
-    ('Post time', None),
+    ('Video ID', 'Video ID'),
+    ('Video name', 'Video name'),
+    ('Post time', 'Post time'),
     ('Affiliate video-attributed GMV', 'Affiliate video-attributed GMV'),
     ('Creator video-attributed orders', 'Creator video-attributed orders'),
     ('Affiliate video orders', 'Affiliate video orders'),
     ('Estimated affiliate partner commission', 'Estimated affiliate partner commission'),
     ('Actual affiliate partner commission', 'Actual affiliate partner commission'),
-    ('Duration', None),
+    ('Duration', 'Duration'),
     ('Video views', 'Video views'),
     ('Video likes', 'Video likes'),
-    ('Video product RPM', None),
+    ('Video product RPM', 'Video product RPM'),
     ('Creator-attributed items sold', 'Creator-attributed items sold'),
 ]
 NUMBER_COLS = {'Affiliate video-attributed GMV', 'Creator video-attributed orders', 'Affiliate video orders',
                'Video views', 'Video likes', 'Creator-attributed items sold'}
-TEXT_COLS = {'Estimated affiliate partner commission', 'Actual affiliate partner commission'}  # sheet simpan "Rp54.327"
+TEXT_COLS = {'Estimated affiliate partner commission', 'Actual affiliate partner commission', 'Video product RPM',
+             'Duration'}  # sheet simpan "Rp54.327"
 
 
 def norm(h):
@@ -98,7 +99,7 @@ def read_source(path):
     hi = next((i for i, r in enumerate(rows[:20]) if 'date' in [norm(c) for c in r]
                and 'product id' in [norm(c) for c in r]), None)
     if hi is None:
-        raise ValueError('Header tidak ketemu (butuh kolom "Date" dan "Product ID"). Pastikan file TAP_GMV SV.')
+        raise ValueError('Header tidak ketemu (butuh kolom "Date" dan "Product ID"). Pastikan file Custom Report video.')
     idx = {norm(c): j for j, c in enumerate(rows[hi])}
     missing = [src for _, src in TARGET_COLUMNS if src and norm(src) not in idx]
     if missing:
@@ -118,12 +119,20 @@ def read_source(path):
                 v = to_number(v)
             elif dst in TEXT_COLS:
                 v = str(v).strip() if v is not None else ''
+            elif dst == 'Video name':
+                v = '' if v is None else str(v)  # apa adanya, sama dengan data lama di sheet
             else:
                 v = '' if v is None else str(v).strip()
             rec[dst] = v
         rec['_day'] = day
         out.append(rec)
     return out
+
+
+def key(row):
+    """(Date, Creator, Product ID, Video ID) = kolom A, B, C, H."""
+    row = [str(c).strip() for c in list(row) + [''] * 8]
+    return row[0], row[1], row[2], row[7]
 
 
 def get_service():
@@ -148,24 +157,24 @@ def main():
 
     svc = get_service()
     values = svc.spreadsheets().values()
-    existing = values.get(spreadsheetId=TARGET_SPREADSHEET_ID, range=f"'{TARGET_SHEET}'!A:C").execute().get('values', [])
+    existing = values.get(spreadsheetId=TARGET_SPREADSHEET_ID, range=f"'{TARGET_SHEET}'!A:H").execute().get('values', [])
     header = [norm(c) for c in (existing[0] if existing else [])]
     want = [norm(d) for d, _ in TARGET_COLUMNS[:3]]
     if header[:3] != want:
         print(f'ERROR: header tab "{TARGET_SHEET}" A1:C1 harus {want}, ketemu {header[:3]}. Belum ada yang ditulis.')
         return
-    keys = {tuple(str(c).strip() for c in (row + ['', '', ''])[:3]) for row in existing[1:]}
+    keys = {key(row) for row in existing[1:]}
     last_row = max((i + 1 for i, row in enumerate(existing) if any(str(c).strip() for c in row)), default=1)
 
     new, dup = [], 0
     for r in records:
-        k = (r['Date'], r['Creator name'], r['Product ID'])
+        k = key([r[d] for d, _ in TARGET_COLUMNS])
         if k in keys:
             dup += 1
             continue
         keys.add(k)
         new.append([r[d] for d, _ in TARGET_COLUMNS])
-    print(f'{dup} baris sudah ada di sheet (Date + Creator + Product ID sama), dilewati.')
+    print(f'{dup} baris sudah ada di sheet (Date + Creator + Product ID + Video ID sama), dilewati.')
     if not new:
         print('SELESAI. 0 baris baru (semua sudah ada).')
         return
