@@ -78,17 +78,21 @@ IMPORTS = {
                             'File SC: hanya creator WEI (ada di roster bulan itu) yang dimasukkan; '
                             'Cussons juga melewati produk pertama yang TIDAK BISA DIAMBIL (tab Product Bank Status); '
                             'brand lain lewat kotak Exclude produk.'),
+    'Raw SV TAP': dict(sub='dari file TAP_GMV SV (CSV)', module='import_raw_sv_tap_cussons', types=['csv', 'xlsx'],
+                       auto_brand=True, zip_only=False, only=('CUSSONS',),
+                       note='Baris dengan GMV / order video ditambah ke tab "Raw SV TAP" (kolom A-T; Kategori Hair Care '
+                            'dihitung rumus sheet). Baris yang Date + Creator + Product ID-nya sudah ada dilewati.'),
 }
 TARGET_ID_MODULES = ('import_live_streaming_unified', 'import_video_bank_unified')
 
 
 def brand_pages(brand):
     """Halaman import yang ada untuk brand ini (OUJI belum punya tab Live Streaming)."""
-    return [p for p in IMPORTS if p not in BRANDS[brand].get('skip', ())]
+    return [p for p in IMPORTS if p not in BRANDS[brand].get('skip', ()) and brand in IMPORTS[p].get('only', (brand,))]
 
 
 PAGE_KIND = {'RAW TAP (GMV)': 'Tab RAW TAP', 'RAW SC (GMV)': 'Tab RAW SC',
-             'Live Streaming': 'Tab Live Streaming', 'Video Bank': 'Tab Video Bank'}
+             'Live Streaming': 'Tab Live Streaming', 'Video Bank': 'Tab Video Bank', 'Raw SV TAP': 'Tab Raw SV TAP'}
 SETTING_PAGE = 'Setting'
 SETTING_TAB = 'Setting'
 SETTING_HEADER = ['Brand', 'Tahun', 'Bulan', 'Jenis', 'Nilai', 'Diubah oleh', 'Diubah pada (WIB)']
@@ -439,6 +443,8 @@ def month_tabs(sheet_id, brand, year, month, tab, settings_ver=None):
 def cutoff_target(page, brand, year, month):
     """(nama tab, header tanggal, huruf kolom) tempat cut-off dicari. Tab None = Cussons dan bulan belum dipilih."""
     mod = importlib.import_module(IMPORTS[page]['module'])
+    if page == 'Raw SV TAP':
+        return mod.TARGET_SHEET, (), 'A'
     if page in ('RAW TAP (GMV)', 'RAW SC (GMV)'):
         p = mod.PROFILES[brand]
         sheet = (month and cussons_month.tab_name('TAP' if page == 'RAW TAP (GMV)' else 'SC', year, month)) if not p['sheet'] \
