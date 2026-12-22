@@ -1,13 +1,17 @@
 """Fitur "Olah Produk" -- KHUSUS BLOOD. File ini berdiri sendiri: modul import brand lain tidak diubah.
 
-1. Upload file TAP_GMV Blood -> video, LIVE, dan views diringkas per produk per hari ke tab "DATA KONTEN PRODUK"
-   (termasuk baris yang GMV-nya 0, yang tidak masuk RAW TAP). Tanggal yang di-upload ulang diganti, bukan ditambah.
-2. Rekap per produk untuk rentang tanggal pilihan: GMV, qty, order dibaca dari RAW SC + RAW TAP (cuma dibaca,
-   tidak pernah ditulis), konten dari tab "DATA KONTEN PRODUK".
+Semua data produk masuk ke satu tab, "RAW PRODUCT", cuma kolom yang dibutuhkan; kolom Source = TAP / SC.
+1. Upload file TAP_GMV / SC_GMV Blood -> RAW PRODUCT.
+   - TAP: baris yang ada GMV / order / refund / video / LIVE, termasuk yang GMV-nya 0. Baris yang cuma punya views
+     (video lama) digabung jadi 1 baris per produk per hari. Tanggal yang di-upload ulang diganti seluruhnya.
+   - SC: 1 baris per Order ID + Product ID. Order yang sudah ada diperbarui (mis. statusnya), bukan ditambah.
+2. "Ambil dari RAW SC & RAW TAP": isi data awal dari dua tab itu (cuma dibaca, tidak pernah ditulis).
+3. Rekap per produk untuk rentang tanggal pilihan, dibaca dari RAW PRODUCT.
 
-Satu-satunya tab yang ditulis file ini: DATA KONTEN PRODUK. Cek mandiri: python olah_produk_blood.py
+Satu-satunya tab yang ditulis file ini: RAW PRODUCT kolom A-R. Cek mandiri: python olah_produk_blood.py
 """
 
+import csv
 import datetime
 import io
 import re
@@ -18,11 +22,17 @@ import blood_rules
 import cussons_month
 from import_live_streaming_unified import to_number
 from import_raw_tap_unified import iter_sheet_rows_streaming
+from xlsx_rows import read_rows
 
 PAGE = 'Olah Produk'
-TAB = 'DATA KONTEN PRODUK'
-HEADER = ['Date', 'Product ID', 'Product name', 'Videos', 'LIVE streams', 'Video views', 'LIVE views']
-COUNTS = HEADER[3:]
+TAB = 'RAW PRODUCT'
+HEADER = ['Date', 'Source', 'Creator', 'Product ID', 'Product name', 'Product category', 'GMV', 'Item sold', 'Orders',
+          'Refund', 'Order ID', 'Order status', 'Content type', 'Content ID', 'Videos', 'LIVE streams', 'Video views',
+          'LIVE views']
+COUNTS = HEADER[14:]
+NUMBERS = ['GMV', 'Item sold', 'Orders', 'Refund'] + COUNTS
+VIEWS_ONLY = '(views konten lama)'  # isi kolom Creator untuk baris gabungan yang cuma punya views
+LAST_COL = 'R'
 RECAP_HEADER = ['Product name', 'Product ID', 'Product category', 'GMV', 'Item sold', 'Harga rata-rata', 'Orders',
                 'Refund', 'Creator dengan sales', 'Videos with sales', 'LIVE with sales'] + COUNTS
 _EPOCH = datetime.date(1899, 12, 30)
@@ -31,8 +41,12 @@ _WRITE_LOCK = threading.Lock()  # kunci sendiri, jadi tidak menahan import brand
 
 # ------------------------------------------------------------- tanggal ----
 def to_day(value):
-    """Teks 'yyyy-mm-dd' / serial Sheets -> date. None kalau bukan tanggal."""
+    """Teks 'yyyy-mm-dd' / 'dd/mm/yyyy' / serial Sheets / datetime -> date. None kalau bukan tanggal."""
     s = str(value if value is not None else '').strip()
+    m = re.match(r'(\d{2})/(\d{2})/(\d{4})', s)
+    if m:
+        d, mth, y = map(int, m.groups())
+        return datetime.date(y, mth, d)
     m = re.match(r'(\d{4})-(\d{2})-(\d{2})', s)
     if m:
         return datetime.date(*map(int, m.groups()))
@@ -45,31 +59,129 @@ def serial(day):
     return (day - _EPOCH).days
 
 
-# ------------------------------------------------------ file TAP -> ringkas ----
-def read_tap_content(source, sheet_name='Custom report'):
-    """File TAP_GMV (path / file terbuka) -> {(tanggal, Product ID): [nama, videos, live, video views, live views]}."""
-    if not zipfile.is_zipfile(source):
-        raise ValueError('File bukan .xlsx yang valid. Export ulang dari TikTok sebagai .xlsx.')
-    rows = iter_sheet_rows_streaming(source, sheet_name)
-    header = {str(v or '').strip(): letter for letter, v in next(rows, {}).items()}
-    missing = [h for h in ['Date', 'Product ID', 'Product name'] + COUNTS if h not in header]
-    if missing:
-        raise ValueError('Kolom tidak ketemu di file: ' + ', '.join(missing) + '. Pastikan ini file TAP_GMV.')
-    shop = header.get('Shop name')
+# --------------------------------------------------- baris RAW PRODUCT ----
+def make(day, source, creator, pid, name, **values):
+    row = dict.fromkeys(HEADER, '')
+    row.update(dict.fromkeys(NUMBERS, 0))
+    row.update({'Date': day, 'Source': source, 'Creator': creator, 'Product ID': pid, 'Product name': name}, **values)
+    return row
+
+
+def key_of(row):
+    """SC: per order per produk. TAP: per tanggal per creator per produk."""
+    if row['Source'] == 'SC':
+        return ('SC', row['Order ID'], row['Product ID'])
+    return ('TAP', row['Date'], row['Creator'].lower(), row['Product ID'])
+
+
+def add_row(out, row):
+    """Gabungkan baris berkunci sama (mis. 1 order beli 2 varian produk yang sama)."""
+    old = out.get(key_of(row))
+    if old is None:
+        out[key_of(row)] = row
+        return
+    for k in NUMBERS:
+        if k != 'Orders' or row['Source'] == 'TAP':  # 1 order tetap 1 walau beberapa varian
+            old[k] += row[k]
+
+
+def tap_rows(records):
+    """records: dict per nama header TAP_GMV (dari file atau dari tab RAW TAP)."""
     out = {}
-    for row in rows:
-        day = to_day(row.get(header['Date']))
-        pid = str(row.get(header['Product ID']) or '').strip()
+    for r in records:
+        num = lambda name: to_number(r.get(name))
+        day, pid = to_day(r.get('Date')), str(r.get('Product ID') or '').strip()
         if day is None or not pid.isdigit():  # baris "Summary"
             continue
-        if shop and 'blood' not in str(row.get(shop) or '').lower():
-            raise ValueError(f'File ini berisi toko "{row.get(shop)}", bukan Blood. Tidak ada data yang ditulis.')
-        rec = out.setdefault((day, pid), [str(row.get(header['Product name']) or '').strip()] + [0] * len(COUNTS))
-        for i, name in enumerate(COUNTS, start=1):
-            rec[i] += int(to_number(row.get(header[name])))
-    if not out:
-        raise ValueError('Tidak ada baris produk yang terbaca di file.')
+        kinds = [label for label, col in (('Video', 'Creator video-attributed orders'),
+                                          ('Livestream', 'Creator LIVE-attributed orders')) if num(col)]
+        if num('Creator-attributed orders') and not kinds:
+            kinds = ['Showcase / Link']
+        row = make(day, 'TAP', str(r.get('Creator name') or '').strip(), pid, str(r.get('Product name') or '').strip(),
+                   **{'GMV': num('Creator-attributed GMV'), 'Item sold': num('Creator-attributed items sold'),
+                      'Orders': num('Creator-attributed orders'), 'Refund': num('GMV (refund)'),
+                      'Content type': ' + '.join(kinds), **{c: num(c) for c in COUNTS}})
+        if not any(row[k] for k in ('GMV', 'Item sold', 'Orders', 'Refund', 'Videos', 'LIVE streams')):
+            if not (row['Video views'] or row['LIVE views']):
+                continue
+            row['Creator'] = VIEWS_ONLY
+        add_row(out, row)
     return out
+
+
+def sc_rows(records):
+    """records: dict per nama header SC_GMV (dari file atau dari tab RAW SC). GMV = Est. Commission Base."""
+    out = {}
+    for r in records:
+        day = to_day(r.get('Time Created')) or to_day(r.get('Date'))
+        order, pid = (str(r.get(k) or '').strip() for k in ('Order ID', 'Product ID'))
+        if day is None or not order or not pid:
+            continue
+        gmv = to_number(r.get('Est. Commission Base'))
+        returned = str(r.get('Fully returned or refunded') or '').strip().lower() == 'yes'
+        add_row(out, make(day, 'SC', str(r.get('Creator Username') or '').strip(), pid,
+                          str(r.get('Product Name') or '').strip(),
+                          **{'GMV': gmv, 'Item sold': to_number(r.get('Quantity')), 'Orders': 1,
+                             'Refund': gmv if returned else 0, 'Order ID': order,
+                             'Order status': str(r.get('Order Status') or '').strip(),
+                             'Content type': str(r.get('Content Type') or '').strip(),
+                             'Content ID': str(r.get('Content ID') or '').strip()}))
+    return out
+
+
+TAP_COLS = ['Date', 'Creator name', 'Product ID', 'Product name', 'Creator-attributed GMV', 'Creator-attributed orders',
+            'Creator video-attributed orders', 'Creator LIVE-attributed orders', 'Creator-attributed items sold',
+            'GMV (refund)'] + COUNTS
+SC_COLS = ['Order ID', 'Product ID', 'Product Name', 'Creator Username', 'Quantity', 'Est. Commission Base',
+           'Order Status', 'Content Type', 'Content ID', 'Fully returned or refunded']
+
+
+def need(header, cols, what):
+    missing = [c for c in cols if c not in header]
+    if missing:
+        raise ValueError(f'Kolom tidak ketemu di {what}: ' + ', '.join(missing))
+
+
+def read_file(name, content):
+    """File TAP_GMV / SC_GMV (dikenali dari isinya) -> ('TAP' / 'SC', baris RAW PRODUCT)."""
+    source = io.BytesIO(content)
+    if zipfile.is_zipfile(source):
+        try:
+            rows = iter_sheet_rows_streaming(source, 'Custom report')  # TAP: streaming, file bisa ratusan MB
+            head = {str(v or '').strip(): letter for letter, v in next(rows, {}).items()}
+        except ValueError:  # tidak ada tab "Custom report"
+            head = {}
+        if 'Creator-attributed GMV' in head:
+            need(head, TAP_COLS, f'file {name}')
+            shop = head.get('Shop name')
+
+            def records():
+                for r in rows:
+                    toko = str(r.get(shop) or '') if shop else 'blood'
+                    if 'blood' not in toko.lower() and to_day(r.get(head['Date'])):
+                        raise ValueError(f'File {name} berisi toko "{toko}", bukan Blood. Tidak ada data yang ditulis.')
+                    yield {c: r.get(head[c]) for c in TAP_COLS}
+            out = tap_rows(records())
+            if not out:
+                raise ValueError(f'Tidak ada data produk yang terbaca di file {name}.')
+            return 'TAP', out
+        table = read_rows(io.BytesIO(content))
+    else:
+        try:
+            table = list(csv.reader(io.StringIO(content.decode('utf-8-sig'))))
+        except UnicodeDecodeError:
+            raise ValueError(f'File {name} tidak terbaca. Export ulang dari TikTok.')
+    head = [str(h or '').strip() for h in table[0]] if table else []
+    if 'Order ID' not in head:
+        raise ValueError(f'File {name} bukan TAP_GMV atau SC_GMV (header tidak dikenal).')
+    need(head, SC_COLS + ['Time Created'], f'file {name}')
+    records = [dict(zip(head, r)) for r in table[1:] if any(r)]
+    if 'blood' not in name.lower() or not any('blood' in str(r['Product Name']).lower() for r in records):
+        raise ValueError(f'File {name}: pastikan ini SC Blood dan nama filenya memuat kata "blood". Tidak ada data yang ditulis.')
+    out = sc_rows(records)
+    if not out:
+        raise ValueError(f'Tidak ada order yang terbaca di file {name}. Cek kolom Time Created.')
+    return 'SC', out
 
 
 # ------------------------------------------------------------ Google Sheets ----
@@ -93,64 +205,85 @@ def read_tab(service, tab, cols='A:AZ'):
         valueRenderOption='UNFORMATTED_VALUE').execute(num_retries=5).get('values', [])
 
 
-def read_content_tab(service, tabs):
-    """Isi DATA KONTEN PRODUK -> {(tanggal, Product ID): [nama, ...angka]}. {} kalau tabnya belum ada / kosong."""
+def read_product_tab(service, tabs):
+    """Isi RAW PRODUCT -> {kunci: baris}. {} kalau tabnya belum ada / kosong."""
     if TAB not in tabs:
         return {}
-    rows = read_tab(service, TAB, 'A:G')
+    rows = read_tab(service, TAB, f'A:{LAST_COL}')
     if not rows:
         return {}
     if [str(c).strip() for c in rows[0]] != HEADER:
-        raise ValueError(f'Header tab "{TAB}" berubah. Kembalikan ke: {", ".join(HEADER)}. Tidak ada data yang ditulis.')
+        raise ValueError(f'Header tab "{TAB}" kolom A-{LAST_COL} berubah. Kembalikan ke: {", ".join(HEADER)}. '
+                         'Tidak ada data yang ditulis.')
     out = {}
     for n, r in enumerate(rows[1:], start=2):
-        r = r + [''] * (len(HEADER) - len(r))
         if not any(str(c).strip() for c in r):
             continue
-        day = to_day(r[0])
-        if day is None:  # jangan sampai baris yang tidak terbaca hilang waktu tab ditulis ulang
-            raise ValueError(f'Tanggal di tab "{TAB}" baris {n} tidak terbaca ("{r[0]}"). Betulkan dulu. '
-                             'Tidak ada data yang ditulis.')
-        out[(day, str(r[1]).strip())] = [str(r[2])] + [int(to_number(v)) for v in r[3:7]]
+        row = dict(zip(HEADER, [str(c) for c in r] + [''] * (len(HEADER) - len(r))))
+        row['Date'] = to_day(r[0])
+        if row['Date'] is None or row['Source'] not in ('TAP', 'SC'):
+            # jangan sampai baris yang tidak terbaca hilang waktu tab ditulis ulang
+            raise ValueError(f'Baris {n} di tab "{TAB}" tidak terbaca (Date "{r[0]}", Source "{row["Source"]}"). '
+                             'Betulkan dulu. Tidak ada data yang ditulis.')
+        for k in NUMBERS:
+            row[k] = to_number(r[HEADER.index(k)]) if len(r) > HEADER.index(k) else 0
+        out[key_of(row)] = row
     return out
 
 
-def save_content(service, new):
-    """Gabungkan ringkasan baru ke DATA KONTEN PRODUK. Tanggal yang ada di `new` diganti seluruhnya.
-    Return (jumlah tanggal baru, jumlah tanggal yang diganti)."""
+def merge(old, new, only_missing=False):
+    """TAP: tanggal yang ada di `new` diganti. SC: order diperbarui. only_missing: yang sudah ada tidak disentuh."""
+    tap_days = {k[1] for k in (old if only_missing else new) if k[0] == 'TAP'}
+    if only_missing:
+        new = {k: v for k, v in new.items() if k not in old and not (k[0] == 'TAP' and k[1] in tap_days)}
+        return {**old, **new}
+    return {**{k: v for k, v in old.items() if not (k[0] == 'TAP' and k[1] in tap_days)}, **new}
+
+
+def save_rows(service, new, only_missing=False):
+    """Gabungkan `new` ke RAW PRODUCT. Return (jumlah baris sebelum, sesudah)."""
     ss = service.spreadsheets()
     sid = blood_rules.SPREADSHEET_ID
+    clean = lambda v: int(v) if isinstance(v, float) and v.is_integer() else v
     with _WRITE_LOCK:
         tabs = tab_props(service)
-        old = read_content_tab(service, tabs)
-        days, old_days = {d for d, _ in new}, {d for d, _ in old}
-        merged = {k: v for k, v in old.items() if k[0] not in days}
-        merged.update(new)
-        values = [HEADER] + [[serial(d), pid] + rec for (d, pid), rec in sorted(merged.items())]
+        old = read_product_tab(service, tabs)
+        merged = merge(old, new, only_missing)
+        cats = load_categories(service, tabs)
+        rows = sorted(merged.values(), key=lambda r: (r['Date'], r['Source'], r['Product ID'], r['Creator'].lower(), r['Order ID']))
+        for r in rows:
+            r['Product category'] = cats.get(r['Product ID']) or category_from_name(r['Product name'])
+        values = [HEADER] + [[serial(r['Date'])] + [clean(r[h]) for h in HEADER[1:]] for r in rows]
         if TAB not in tabs:
             reply = ss.batchUpdate(spreadsheetId=sid, body={'requests': [{'addSheet': {'properties': {
-                'title': TAB, 'gridProperties': {'rowCount': len(values) + 1000, 'columnCount': len(HEADER),
-                                                 'frozenRowCount': 1}}}}]}).execute()
+                'title': TAB, 'gridProperties': {'rowCount': len(values) + 1000, 'columnCount': 26}}}}]}).execute()
             props = reply['replies'][0]['addSheet']['properties']
-            ss.batchUpdate(spreadsheetId=sid, body={'requests': [
-                {'repeatCell': {'range': {'sheetId': props['sheetId'], 'startRowIndex': 1, 'startColumnIndex': 0,
-                                          'endColumnIndex': 1},
-                                'cell': {'userEnteredFormat': {'numberFormat': {'type': 'DATE', 'pattern': 'yyyy-mm-dd'}}},
-                                'fields': 'userEnteredFormat.numberFormat'}},
-                {'repeatCell': {'range': {'sheetId': props['sheetId'], 'startRowIndex': 0, 'endRowIndex': 1},
-                                'cell': {'userEnteredFormat': {'textFormat': {'bold': True}}},
-                                'fields': 'userEnteredFormat.textFormat.bold'}}]}).execute()
         else:
             props = tabs[TAB]
+        gid, requests = props['sheetId'], []
         short = len(values) + 1 - props['gridProperties']['rowCount']
         if short > 0:
-            ss.batchUpdate(spreadsheetId=sid, body={'requests': [{'appendDimension': {
-                'sheetId': props['sheetId'], 'dimension': 'ROWS', 'length': short + 1000}}]}).execute()
-        # RAW: Product ID 19 digit tetap teks. Satu panggilan = semua tertulis atau tidak sama sekali.
+            requests.append({'appendDimension': {'sheetId': gid, 'dimension': 'ROWS', 'length': short + 1000}})
+        if not old:  # pertama kali: format tanggal, Rupiah, header tebal & beku
+            fmt = lambda c, kind, pattern: {'repeatCell': {
+                'range': {'sheetId': gid, 'startRowIndex': 1, 'startColumnIndex': c, 'endColumnIndex': c + 1},
+                'cell': {'userEnteredFormat': {'numberFormat': {'type': kind, 'pattern': pattern}}},
+                'fields': 'userEnteredFormat.numberFormat'}}
+            requests += [fmt(0, 'DATE', 'yyyy-mm-dd'), fmt(HEADER.index('GMV'), 'NUMBER', '"Rp"#,##0'),
+                         fmt(HEADER.index('Refund'), 'NUMBER', '"Rp"#,##0'),
+                         {'repeatCell': {'range': {'sheetId': gid, 'startRowIndex': 0, 'endRowIndex': 1,
+                                                   'startColumnIndex': 0, 'endColumnIndex': len(HEADER)},
+                                         'cell': {'userEnteredFormat': {'textFormat': {'bold': True}}},
+                                         'fields': 'userEnteredFormat.textFormat.bold'}},
+                         {'updateSheetProperties': {'properties': {'sheetId': gid, 'gridProperties': {'frozenRowCount': 1}},
+                                                    'fields': 'gridProperties.frozenRowCount'}}]
+        if requests:
+            ss.batchUpdate(spreadsheetId=sid, body={'requests': requests}).execute()
+        # RAW: ID 19 digit tetap teks. Satu panggilan = semua tertulis atau tidak sama sekali.
         ss.values().update(spreadsheetId=sid, range=f"'{TAB}'!A1", valueInputOption='RAW',
                            body={'values': values}).execute(num_retries=5)
-        ss.values().clear(spreadsheetId=sid, range=f"'{TAB}'!A{len(values) + 1}:G").execute(num_retries=5)
-    return len(days - old_days), len(days & old_days)
+        ss.values().clear(spreadsheetId=sid, range=f"'{TAB}'!A{len(values) + 1}:{LAST_COL}").execute(num_retries=5)
+    return len(old), len(merged)
 
 
 def _table(rows, first):
@@ -159,45 +292,20 @@ def _table(rows, first):
     if at is None:
         raise ValueError(f'Baris header "{first}" tidak ketemu.')
     head = [str(h).strip() for h in rows[at]]
-    return [dict(zip(head, r + [''] * (len(head) - len(r)))) for r in rows[at + 1:] if any(str(c).strip() for c in r)]
+    return head, [dict(zip(head, r + [''] * (len(head) - len(r)))) for r in rows[at + 1:] if any(str(c).strip() for c in r)]
 
 
-def load_sales(service, tabs):
-    """RAW SC + RAW TAP -> list baris penjualan dengan bentuk yang sama."""
-    names = {k: cussons_month.setting('BLOOD', f'Tab {k}') or k for k in ('RAW SC', 'RAW TAP')}
-    need = {'RAW SC': ('Order ID', ['Date', 'Product ID', 'Product Name', 'Creator Username', 'Est. Commission Base',
-                                    'Quantity', 'Content Type', 'Content ID', 'Fully returned or refunded']),
-            'RAW TAP': ('Date', ['Creator name', 'Product ID', 'Product name', 'Creator-attributed GMV',
-                                 'Creator-attributed items sold', 'Creator-attributed orders', 'GMV (refund)',
-                                 'Creator video-attributed orders', 'Creator LIVE-attributed orders'])}
-    raw = {}
-    for kind, (first, cols) in need.items():
-        if names[kind] not in tabs:
-            raise ValueError(f'Tab "{names[kind]}" tidak ketemu di sheet Blood.')
-        raw[kind] = _table(read_tab(service, names[kind]), first)
-        missing = [c for c in cols if raw[kind] and c not in raw[kind][0]]
-        if missing:
-            raise ValueError(f'Kolom tidak ketemu di tab "{names[kind]}": ' + ', '.join(missing))
-    out = []
-    for r in raw['RAW SC']:
-        kind = str(r['Content Type']).strip()
-        gmv = to_number(r['Est. Commission Base'])  # keputusan tim: SC pakai Est. Commission Base, bukan Payment Amount
-        out.append(dict(day=to_day(r['Date']), pid=str(r['Product ID']).strip(), name=str(r['Product Name']),
-                        creator=str(r['Creator Username']).strip().lower(), gmv=gmv, qty=to_number(r['Quantity']),
-                        order=str(r['Order ID']), orders=0,
-                        refund=gmv if str(r['Fully returned or refunded']).strip().lower() == 'yes' else 0,
-                        video=str(r['Content ID']) if kind == 'Video' else None,
-                        live=str(r['Content ID']) if kind == 'Livestream' else None))
-    for r in raw['RAW TAP']:
-        creator = str(r['Creator name']).strip().lower()
-        unit = f'TAP|{r["Date"]}|{creator}'  # TAP tidak punya Content ID: 1 creator per hari dihitung 1 konten
-        out.append(dict(day=to_day(r['Date']), pid=str(r['Product ID']).strip(), name=str(r['Product name']),
-                        creator=creator, gmv=to_number(r['Creator-attributed GMV']),
-                        qty=to_number(r['Creator-attributed items sold']), order=None,
-                        orders=to_number(r['Creator-attributed orders']), refund=to_number(r['GMV (refund)']),
-                        video=unit if to_number(r['Creator video-attributed orders']) else None,
-                        live=unit if to_number(r['Creator LIVE-attributed orders']) else None))
-    return [r for r in out if r['day'] and r['pid']]
+def read_raw_tabs(service):
+    """RAW SC + RAW TAP (cuma dibaca) -> baris RAW PRODUCT."""
+    tabs, out = tab_props(service), {}
+    for kind, first, cols, build in (('RAW SC', 'Order ID', SC_COLS, sc_rows), ('RAW TAP', 'Date', TAP_COLS, tap_rows)):
+        name = cussons_month.setting('BLOOD', f'Tab {kind}') or kind
+        if name not in tabs:
+            raise ValueError(f'Tab "{name}" tidak ketemu di sheet Blood.')
+        head, records = _table(read_tab(service, name), first)
+        need(head, cols, f'tab "{name}"')
+        out.update(build(records))
+    return out
 
 
 def load_categories(service, tabs):
@@ -219,10 +327,9 @@ def load_rosters(service, tabs, months):
 
 def load_all(service):
     tabs = tab_props(service)
-    sales = load_sales(service, tabs)
-    months = sorted({(r['day'].year, r['day'].month) for r in sales})
-    return dict(sales=sales, content=read_content_tab(service, tabs), categories=load_categories(service, tabs),
-                rosters=load_rosters(service, tabs, months))
+    rows = list(read_product_tab(service, tabs).values())
+    months = sorted({(r['Date'].year, r['Date'].month) for r in rows})
+    return dict(rows=rows, categories=load_categories(service, tabs), rosters=load_rosters(service, tabs, months))
 
 
 # ------------------------------------------------------------------- rekap ----
@@ -241,37 +348,38 @@ def category_from_name(name):
 def recap(data, start, end, community=False, sort='GMV'):
     """Satu dict per produk (kunci = RECAP_HEADER), urut GMV / qty terbesar. Produk yang cuma punya konten ikut tampil."""
     acc = {}
-
-    def get(pid, name):
-        return acc.setdefault(pid, dict(name=name, gmv=0, qty=0, orders=0, refund=0, order_ids=set(), creators=set(),
-                                        videos=set(), lives=set(), content=[0] * len(COUNTS)))
-
-    for r in data['sales']:
-        if not start <= r['day'] <= end:
+    for r in data['rows']:
+        if not start <= r['Date'] <= end:
             continue
-        if community and r['creator'] not in (data['rosters'].get((r['day'].year, r['day'].month)) or ()):
+        creator = r['Creator'].lower()
+        roster = data['rosters'].get((r['Date'].year, r['Date'].month)) or ()
+        sales = not community or creator in roster  # konten TAP selalu milik creator community
+        if not sales and not any(r[c] for c in COUNTS):
             continue
-        a = get(r['pid'], r['name'])
-        for k in ('gmv', 'qty', 'orders', 'refund'):
+        a = acc.setdefault(r['Product ID'], dict(name=r['Product name'], creators=set(), videos=set(), lives=set(),
+                                                 **dict.fromkeys(NUMBERS, 0)))
+        for k in COUNTS + (NUMBERS[:4] if sales else []):
             a[k] += r[k]
-        for key, value in (('order_ids', r['order']), ('creators', r['creator']), ('videos', r['video']), ('lives', r['live'])):
-            if value:
-                a[key].add(value)
-    for (day, pid), rec in data['content'].items():
-        if start <= day <= end and any(rec[1:]):
-            a = get(pid, rec[0])
-            a['content'] = [x + y for x, y in zip(a['content'], rec[1:])]
+        if sales and r['Orders']:
+            a['creators'].add(creator)
+            # TAP tidak punya Content ID: 1 creator per hari dihitung 1 konten
+            unit = r['Content ID'] if r['Source'] == 'SC' else (r['Date'], creator)
+            if 'Video' in r['Content type']:
+                a['videos'].add(unit)
+            if 'Livestream' in r['Content type']:
+                a['lives'].add(unit)
     rows = [dict(zip(RECAP_HEADER, [
-        a['name'], pid, data['categories'].get(pid) or category_from_name(a['name']), round(a['gmv']), round(a['qty']),
-        round(a['gmv'] / a['qty']) if a['qty'] else 0, round(len(a['order_ids']) + a['orders']), round(a['refund']),
-        len(a['creators']), len(a['videos']), len(a['lives'])] + a['content'])) for pid, a in acc.items()]
+        a['name'], pid, data['categories'].get(pid) or category_from_name(a['name']), round(a['GMV']), round(a['Item sold']),
+        round(a['GMV'] / a['Item sold']) if a['Item sold'] else 0, round(a['Orders']), round(a['Refund']),
+        len(a['creators']), len(a['videos']), len(a['lives'])] + [round(a[c]) for c in COUNTS])) for pid, a in acc.items()]
     first, second = ('Item sold', 'GMV') if sort == 'QTY' else ('GMV', 'Item sold')
     return sorted(rows, key=lambda r: (-r[first], -r[second], -r['Videos'], -r['LIVE streams'], r['Product ID']))
 
 
 def missing_days(data, start, end):
-    """Tanggal dalam rentang yang belum punya data konten."""
-    have = {d for d, _ in data['content']}
+    """Tanggal yang file TAP-nya belum di-upload. RAW TAP cuma menyimpan baris GMV > 0, jadi tanggal yang datanya
+    cuma dari sana tidak punya baris TAP dengan GMV 0."""
+    have = {r['Date'] for r in data['rows'] if r['Source'] == 'TAP' and not r['GMV']}
     return [d for d in (start + datetime.timedelta(days=i) for i in range((end - start).days + 1)) if d not in have]
 
 
@@ -324,45 +432,60 @@ def page(st, credentials_file, user, app_log):
         st.error('credentials.json tidak ketemu dan [gcp_service_account] belum diisi di secrets.')
         return
 
+    def store(files_label, build, only_missing=False):
+        """build() -> baris baru; simpan, catat log, tampilkan hasil setelah rerun."""
+        new = {}
+        try:
+            with st.spinner('Membaca data...'):
+                new = build()
+            with st.spinner(f'Menulis ke tab {TAB}...'):
+                before, after = save_rows(get_service(cred), new, only_missing)
+        except Exception as e:
+            ok, msg = False, str(e) if isinstance(e, ValueError) else f'Gagal ({type(e).__name__}): {str(e)[:300]}'
+        else:
+            ok, msg = True, f'Tersimpan di tab {TAB}: {before} baris sebelumnya, sekarang {after} baris.'
+            st.session_state.pop('op_data', None)
+            st.session_state.op_turn += 1
+        days = sorted(r['Date'] for r in new.values())
+        app_log(user, PAGE, files_label[:300], f'{days[0]:%d-%m-%Y} s/d {days[-1]:%d-%m-%Y}' if days else '',
+                blood_rules.SPREADSHEET_ID, TAB, len(new) if ok else 0, ('OK: ' if ok else 'GAGAL: ') + msg)
+        st.session_state.op_msg = (ok, msg)
+        st.rerun()
+
+    def from_files(files):
+        new, tap_days = {}, set()
+        for f in files:
+            kind, part = read_file(f.name, f.getvalue())
+            if kind == 'TAP':
+                days = {r['Date'] for r in part.values()}
+                if days & tap_days:
+                    raise ValueError(f'Tanggal {_short(sorted(days & tap_days))} ada di lebih dari satu file TAP. '
+                                     'Upload satu file saja untuk tanggal itu.')
+                tap_days |= days
+            new.update(part)
+        return new
+
     with st.container(key='form'):
-        st.markdown(f'<p class="tgt"><b>1. Tambah data konten</b> (video, LIVE, views) dari file TAP_GMV ke tab '
-                    f'<b>{TAB}</b>. RAW TAP dan RAW SC tidak diubah.</p>', unsafe_allow_html=True)
+        st.markdown(f'<p class="tgt"><b>1. Upload data</b> TAP_GMV atau SC_GMV ke tab <b>{TAB}</b>. Hanya kolom yang '
+                    'dibutuhkan yang disimpan; kolom Source menandai TAP atau SC.</p>', unsafe_allow_html=True)
         turn = st.session_state.setdefault('op_turn', 0)  # ganti key = kosongkan uploader setelah selesai
-        files = st.file_uploader('File TAP_GMV Blood (boleh beberapa sekaligus)', type=['xlsx'],
+        files = st.file_uploader('File TAP_GMV / SC_GMV Blood (boleh beberapa sekaligus)', type=['xlsx', 'csv'],
                                  accept_multiple_files=True, key=f'op_files_{turn}')
-        st.caption('Tanggal yang sudah ada diganti dengan isi file terbaru, jadi upload ulang tidak bikin dobel.')
-        if st.button('Simpan data konten', type='primary', key='op_save', disabled=not files):
-            try:
-                new = {}
-                with st.spinner('Membaca file...'):
-                    for f in files:
-                        part = read_tap_content(io.BytesIO(f.getvalue()))
-                        clash = {d for d, _ in new} & {d for d, _ in part}
-                        if clash:
-                            raise ValueError(f'Tanggal {_short(sorted(clash))} ada di lebih dari satu file. '
-                                             'Upload satu file saja untuk tanggal itu.')
-                        new.update(part)
-                with st.spinner('Menulis ke sheet...'):
-                    added, replaced = save_content(get_service(cred), new)
-            except Exception as e:
-                msg, ok = (str(e) if isinstance(e, ValueError) else f'Gagal ({type(e).__name__}): {str(e)[:300]}'), False
-            else:
-                msg, ok = f'Tersimpan: {added} tanggal baru, {replaced} tanggal diganti.', True
-                st.session_state.pop('op_data', None)
-                st.session_state.op_turn += 1
-            days = sorted({d for d, _ in new})
-            app_log(user, PAGE, ', '.join(f.name for f in files)[:300],
-                    f'{days[0]:%d-%m-%Y} s/d {days[-1]:%d-%m-%Y}' if days else '', blood_rules.SPREADSHEET_ID, TAB,
-                    len(new) if ok else 0, ('OK: ' if ok else 'GAGAL: ') + msg)
-            st.session_state.op_msg = (ok, msg)
-            st.rerun()
+        st.caption('Upload ulang tidak bikin dobel: tanggal TAP diganti isi file terbaru, order SC diperbarui.')
+        c1, c2 = st.columns(2)
+        if c1.button('Simpan ke RAW PRODUCT', type='primary', key='op_save', disabled=not files, width='stretch'):
+            store(', '.join(f.name for f in files), lambda: from_files(files))
+        if c2.button('Ambil dari RAW SC & RAW TAP', key='op_pull', width='stretch',
+                     help='Isi data awal, atau susulkan data yang sudah diimport ke RAW SC dan RAW TAP. Kedua tab itu cuma '
+                          'dibaca. Data yang sudah ada di RAW PRODUCT tidak ditimpa.'):
+            store('RAW SC + RAW TAP', lambda: read_raw_tabs(get_service(cred)), only_missing=True)
         if st.session_state.get('op_msg'):
             ok, msg = st.session_state.pop('op_msg')
             banner(msg, 'ok' if ok else 'bad')
 
     with st.container(key='result'):
         c1, c2 = st.columns([4, 1], vertical_alignment='center')
-        c1.markdown('<p class="tgt"><b>2. Rekap produk</b> dari RAW SC, RAW TAP, dan data konten.</p>', unsafe_allow_html=True)
+        c1.markdown('<p class="tgt"><b>2. Rekap produk</b> dari tab RAW PRODUCT.</p>', unsafe_allow_html=True)
         if c2.button('Muat ulang data', key='op_reload', width='stretch'):
             st.session_state.pop('op_data', None)
         if 'op_data' not in st.session_state:
@@ -373,9 +496,9 @@ def page(st, credentials_file, user, app_log):
                 banner(str(e) if isinstance(e, ValueError) else f'Sheet tidak terbaca ({type(e).__name__}): {str(e)[:300]}', 'bad')
                 return
         data = st.session_state.op_data
-        all_days = {r['day'] for r in data['sales']} | {d for d, _ in data['content']}
+        all_days = {r['Date'] for r in data['rows']}
         if not all_days:
-            banner('Belum ada data di RAW SC, RAW TAP, maupun data konten.')
+            banner('RAW PRODUCT masih kosong. Klik "Ambil dari RAW SC & RAW TAP" untuk mengisi data awal, atau upload file di atas.')
             return
         last = max(all_days)
         c1, c2, c3, c4 = st.columns(4)
@@ -397,8 +520,8 @@ def page(st, credentials_file, user, app_log):
                 return
         gaps = missing_days(data, start, end)
         if gaps:
-            banner(f'Data konten belum ada untuk {len(gaps)} tanggal: {_short(gaps)}. Kolom Videos, LIVE streams, dan views '
-                   'belum lengkap sampai file TAP-nya di-upload di atas.')
+            banner(f'File TAP belum di-upload untuk {len(gaps)} tanggal: {_short(gaps)}. Kolom Videos, LIVE streams, dan views '
+                   'belum lengkap untuk tanggal itu.')
         rows = recap(data, start, end, who == 'Community', sort)
         if not rows:
             banner('Tidak ada penjualan atau konten di rentang tanggal ini.')
@@ -423,14 +546,24 @@ if __name__ == '__main__':
     assert serial(d(2026, 12, 20)) == 46376
     assert category_from_name('Bundle Lutchu | Corn Pads') == 'Corn Pads Washable'
     assert category_from_name('Corn Liner 18cm') == 'Panty Liner'
-    s = dict(day=d(2026, 12, 1), pid='1', name='Liner', creator='a', gmv=100, qty=2, order='o1', orders=0, refund=0,
-             video='v1', live=None)
-    demo = dict(sales=[s, dict(s, pid='2', gmv=300, qty=1, creator='luar'), dict(s, day=d(2026, 11, 30), gmv=999)],
-                content={(d(2026, 12, 1), '1'): ['Liner', 3, 1, 50, 9], (d(2026, 12, 2), '3'): ['Pads', 1, 0, 5, 0]},
-                categories={}, rosters={(2026, 12): {'a'}, (2026, 11): set()})
+    sc = dict.fromkeys(SC_COLS, '')
+    sc.update({'Order ID': 'o1', 'Product ID': '1', 'Product Name': 'Liner', 'Creator Username': 'A', 'Quantity': '1',
+               'Est. Commission Base': '100', 'Time Created': '01/12/2026 10:00:00', 'Content Type': 'Video', 'Content ID': 'v1'})
+    tap = dict.fromkeys(TAP_COLS, 0)
+    tap.update({'Date': '2026-12-01', 'Creator name': 'b', 'Product ID': '1', 'Product name': 'Liner', 'Videos': 3})
+    new = {**sc_rows([sc, dict(sc), dict(sc, **{'Order ID': 'o2', 'Product ID': '2', 'Creator Username': 'luar',
+                                               'Est. Commission Base': '300'})]),
+           **tap_rows([tap, dict(tap, **{'Videos': 0, 'Video views': 5}), dict(tap, **{'Videos': 0}),
+                       dict(tap, **{'Videos': 0, 'Video views': 7, 'Creator name': 'c'})])}
+    assert len(new) == 4 and new[('SC', 'o1', '1')]['Item sold'] == 2 and new[('SC', 'o1', '1')]['Orders'] == 1
+    assert new[('TAP', d(2026, 12, 1), VIEWS_ONLY, '1')]['Video views'] == 12
+    demo = dict(rows=list(new.values()), categories={}, rosters={(2026, 12): {'a', 'b'}})
     r = recap(demo, d(2026, 12, 1), d(2026, 12, 2))
-    assert [x['Product ID'] for x in r] == ['2', '1', '3'] and r[1]['Videos'] == 3 and r[1]['Harga rata-rata'] == 50
-    assert [x['Product ID'] for x in recap(demo, d(2026, 12, 1), d(2026, 12, 2), sort='QTY')] == ['1', '2', '3']
-    assert [x['Product ID'] for x in recap(demo, d(2026, 12, 1), d(2026, 12, 2), community=True)] == ['1', '3']
-    assert missing_days(demo, d(2026, 12, 1), d(2026, 12, 3)) == [d(2026, 12, 3)]
+    assert [x['Product ID'] for x in r] == ['2', '1'] and r[1]['Videos'] == 3 and r[1]['GMV'] == 200 and r[1]['Video views'] == 12
+    assert [x['Product ID'] for x in recap(demo, d(2026, 12, 1), d(2026, 12, 2), sort='QTY')] == ['1', '2']
+    assert [x['Product ID'] for x in recap(demo, d(2026, 12, 1), d(2026, 12, 2), community=True)] == ['1']
+    assert missing_days(demo, d(2026, 12, 1), d(2026, 12, 2)) == [d(2026, 12, 2)]
+    redo = tap_rows([dict(tap, **{'Videos': 1})])
+    assert sum(x['Videos'] for x in merge(new, redo).values()) == 1 and len(merge(new, redo)) == 3
+    assert merge(new, redo, only_missing=True) == new
     print('OK')
