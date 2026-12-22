@@ -16,13 +16,13 @@ import datetime
 import io
 import re
 import threading
+import xml.etree.ElementTree as ET
 import zipfile
 
 import blood_rules
 import cussons_month
 from import_live_streaming_unified import to_number
-from import_raw_tap_unified import iter_sheet_rows_streaming
-from xlsx_rows import read_rows
+from import_raw_tap_unified import col_map_cussons, iter_sheet_rows_streaming
 
 PAGE = 'Olah Produk'
 TAB = 'RAW PRODUCT'
@@ -47,7 +47,7 @@ def to_day(value):
     if m:
         d, mth, y = map(int, m.groups())
         return datetime.date(y, mth, d)
-    m = re.match(r'(\d{4})-(\d{2})-(\d{2})', s)
+    m = re.match(r'(\d{4})-(\d{2})-(\d{2})(?:[ T].*)?$', s)  # rentang '2026-12-01-2026-12-20' bukan tanggal
     if m:
         return datetime.date(*map(int, m.groups()))
     if re.fullmatch(r'\d{5}(\.\d+)?', s):
@@ -87,7 +87,7 @@ def add_row(out, row):
 
 def tap_rows(records):
     """records: dict per nama header TAP_GMV (dari file atau dari tab RAW TAP)."""
-    out = {}
+    out, seen = {}, set()
     for r in records:
         num = lambda name: to_number(r.get(name))
         day, pid = to_day(r.get('Date')), str(r.get('Product ID') or '').strip()
@@ -105,6 +105,11 @@ def tap_rows(records):
             if not (row['Video views'] or row['LIVE views']):
                 continue
             row['Creator'] = VIEWS_ONLY
+        # baris yang sama ke-paste dua kali waktu file harian digabung manual: hitung sekali
+        unit = (day, str(r.get('Creator name') or '').strip().lower(), pid, str(r.get('Campaign ID') or ''))
+        if r.get('Campaign ID') and unit in seen:
+            continue
+        seen.add(unit)
         add_row(out, row)
     return out
 
@@ -142,46 +147,99 @@ def need(header, cols, what):
         raise ValueError(f'Kolom tidak ketemu di {what}: ' + ', '.join(missing))
 
 
-def read_file(name, content):
-    """File TAP_GMV / SC_GMV (dikenali dari isinya) -> ('TAP' / 'SC', baris RAW PRODUCT)."""
-    source = io.BytesIO(content)
-    if zipfile.is_zipfile(source):
-        try:
-            rows = iter_sheet_rows_streaming(source, 'Custom report')  # TAP: streaming, file bisa ratusan MB
-            head = {str(v or '').strip(): letter for letter, v in next(rows, {}).items()}
-        except ValueError:  # tidak ada tab "Custom report"
-            head = {}
-        if 'Creator-attributed GMV' in head:
-            need(head, TAP_COLS, f'file {name}')
-            shop = head.get('Shop name')
+# Nama lain header TAP yang pernah dipakai TikTok, mis. "Affiliate GMV" = "Creator-attributed GMV".
+_ALIASES = {names[0]: names for _, names in col_map_cussons()}
+_norm = lambda h: ' '.join(str(h if h is not None else '').replace('\ufeff', '').split()).lower()
 
-            def records():
-                for r in rows:
-                    toko = str(r.get(shop) or '') if shop else 'blood'
-                    if 'blood' not in toko.lower() and to_day(r.get(head['Date'])):
-                        raise ValueError(f'File {name} berisi toko "{toko}", bukan Blood. Tidak ada data yang ditulis.')
-                    yield {c: r.get(head[c]) for c in TAP_COLS}
-            out = tap_rows(records())
-            if not out:
-                raise ValueError(f'Tidak ada data produk yang terbaca di file {name}.')
-            return 'TAP', out
-        table = read_rows(io.BytesIO(content))
-    else:
-        try:
-            table = list(csv.reader(io.StringIO(content.decode('utf-8-sig'))))
-        except UnicodeDecodeError:
-            raise ValueError(f'File {name} tidak terbaca. Export ulang dari TikTok.')
-    head = [str(h or '').strip() for h in table[0]] if table else []
-    if 'Order ID' not in head:
-        raise ValueError(f'File {name} bukan TAP_GMV atau SC_GMV (header tidak dikenal).')
-    need(head, SC_COLS + ['Time Created'], f'file {name}')
-    records = [dict(zip(head, r)) for r in table[1:] if any(r)]
-    if 'blood' not in name.lower() or not any('blood' in str(r['Product Name']).lower() for r in records):
+
+def match_header(cells, cols):
+    """{nama kolom yang dibutuhkan: letak di file}. Huruf besar/spasi diabaikan; kalau tidak ada yang sama persis,
+    header yang AWALANNYA sama juga diterima (mis. "Creator-attributed GMV (Rp)")."""
+    where = {}
+    for pos, h in cells.items():
+        if _norm(h):
+            where.setdefault(_norm(h), pos)
+    out = {}
+    for c in cols:
+        names = [_norm(n) for n in _ALIASES.get(c, [c])]
+        hit = next((where[n] for n in names if n in where), None)
+        if hit is None:
+            near = [pos for h, pos in where.items() if h.startswith(_norm(c))]
+            hit = near[0] if len(near) == 1 else None
+        if hit is not None:
+            out[c] = hit
+    return out
+
+
+def file_tables(name, content):
+    """Tiap tab di file -> (nama tab, iterator baris {letak: nilai}). CSV = satu tab."""
+    if zipfile.is_zipfile(io.BytesIO(content)):
+        with zipfile.ZipFile(io.BytesIO(content)) as z:
+            if 'xl/workbook.xml' not in z.namelist():
+                raise ValueError(f'File {name} bukan .xlsx yang valid. Export ulang dari TikTok.')
+            tabs = [e.get('name') for e in ET.fromstring(z.read('xl/workbook.xml')).iter() if e.tag.endswith('}sheet')]
+        for tab in tabs:
+            yield tab, iter_sheet_rows_streaming(io.BytesIO(content), tab)
+        return
+    try:
+        text = content.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise ValueError(f'File {name} tidak terbaca. Export ulang dari TikTok sebagai .xlsx atau .csv.')
+    yield 'CSV', (dict(enumerate(r)) for r in csv.reader(io.StringIO(text)))
+
+
+def read_file(name, content):
+    """File TAP_GMV / SC_GMV -> ('TAP' / 'SC', baris RAW PRODUCT). Jenis file dari AWAL nama file ("TAP..." / "SC...");
+    kalau namanya lain, dari header-nya. Nama tab bebas, header dicari di 10 baris pertama tiap tab."""
+    prefix = name.strip().upper()
+    kinds = ['TAP'] if prefix.startswith('TAP') else ['SC'] if prefix.startswith('SC') else ['TAP', 'SC']
+    spec = {'TAP': (TAP_COLS, ['Date', 'Creator name', 'Product ID']),
+            'SC': (SC_COLS + ['Time Created'], ['Order ID', 'Product ID'])}
+    found, seen_headers, day_tab = {}, [], {}
+    kind = None
+    for tab, rows in file_tables(name, content):
+        head = None
+        for n, cells in enumerate(rows):
+            for k in kinds:
+                cols, marks = spec[k]
+                m = match_header(cells, cols + ['Shop name', 'Campaign ID'])
+                if all(c in m for c in marks):
+                    head, kind = m, k
+                    break
+            if head or n >= 9:
+                break
+            if any(_norm(c) for c in cells.values()):
+                seen_headers.append((tab, [str(c).strip() for c in cells.values() if _norm(c)][:8]))
+        if not head:
+            continue
+        kinds = [kind]
+        need(head, spec[kind][0], f'file {name}, tab "{tab}"')
+
+        def records(rows=rows, head=head):
+            for r in rows:
+                shop = str(r.get(head['Shop name']) or '') if 'Shop name' in head else 'blood'
+                if kind == 'TAP' and 'blood' not in shop.lower() and to_day(r.get(head['Date'])):
+                    raise ValueError(f'File {name} berisi toko "{shop}", bukan Blood. Tidak ada data yang ditulis.')
+                yield {c: r.get(pos) for c, pos in head.items()}
+        part = tap_rows(records()) if kind == 'TAP' else sc_rows(records())
+        if kind == 'TAP':
+            for day in {r['Date'] for r in part.values()}:
+                if day_tab.setdefault(day, tab) != tab:
+                    raise ValueError(f'File {name}: tanggal {day:%d-%m-%Y} ada di tab "{day_tab[day]}" dan "{tab}". '
+                                     'Hapus salah satu supaya tidak dobel.')
+        found.update(part)
+    if kind is None:
+        label = ' atau '.join(f'{k} ({", ".join(spec[k][1])})' for k in kinds)
+        shown = '; '.join(f'tab "{t}": {", ".join(h)}' for t, h in seen_headers[:3]) or 'tidak ada isi'
+        raise ValueError(f'File {name}: baris header {label} tidak ketemu di 10 baris pertama. Yang terbaca: {shown[:500]}')
+    if not found:
+        raise ValueError(f'File {name}: header ketemu, tapi tidak ada data yang terbaca. '
+                         + ('Kolom Date harus per hari (mis. 2026-12-20), bukan rentang tanggal.' if kind == 'TAP'
+                            else 'Cek kolom Time Created.'))
+    if kind == 'SC' and ('blood' not in name.lower()
+                         or not any('blood' in r['Product name'].lower() for r in found.values())):
         raise ValueError(f'File {name}: pastikan ini SC Blood dan nama filenya memuat kata "blood". Tidak ada data yang ditulis.')
-    out = sc_rows(records)
-    if not out:
-        raise ValueError(f'Tidak ada order yang terbaca di file {name}. Cek kolom Time Created.')
-    return 'SC', out
+    return kind, found
 
 
 # ------------------------------------------------------------ Google Sheets ----
@@ -566,4 +624,7 @@ if __name__ == '__main__':
     redo = tap_rows([dict(tap, **{'Videos': 1})])
     assert sum(x['Videos'] for x in merge(new, redo).values()) == 1 and len(merge(new, redo)) == 3
     assert merge(new, redo, only_missing=True) == new
+    assert to_day('2026-12-01-2026-12-20') is None and to_day('2026-12-01 00:00:00') == d(2026, 12, 1)
+    assert match_header({'A': ' date ', 'B': 'Affiliate GMV', 'C': 'GMV (refund) Rp'}, ['Date', 'Creator-attributed GMV', 'GMV (refund)']) \
+        == {'Date': 'A', 'Creator-attributed GMV': 'B', 'GMV (refund)': 'C'}
     print('OK')
