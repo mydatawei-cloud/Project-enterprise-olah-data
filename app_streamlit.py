@@ -338,6 +338,9 @@ def sidebar(user, brand):
                              type='primary' if st.session_state.page == name else 'secondary'):
                     st.session_state.page = name
                     st.rerun()
+            if brand == 'BLOOD':  # fitur khusus Blood
+                import olah_produk_blood
+                olah_produk_blood.nav_button(st)
             st.markdown('<div class="side-label">Pengaturan</div>', unsafe_allow_html=True)
             if st.button(SETTING_PAGE, key='nav_setting', width='stretch',
                          type='primary' if st.session_state.page == SETTING_PAGE else 'secondary'):
@@ -934,6 +937,12 @@ def render(user):
     st.session_state.setdefault('results', {})
     brand = st.query_params.get('brand')
     brand = brand if brand in BRANDS else None
+    if brand == 'BLOOD' and st.session_state.page == 'Olah Produk':  # fitur khusus Blood
+        import olah_produk_blood
+        apply_settings()
+        sidebar(user, brand)
+        olah_produk_blood.page(st, credentials_file, user, app_log)
+        return
     if brand and st.session_state.page not in brand_pages(brand) + [SETTING_PAGE]:
         st.session_state.page = brand_pages(brand)[0]  # mis. pindah dari Live Streaming brand lain ke OUJI
     apply_settings()
