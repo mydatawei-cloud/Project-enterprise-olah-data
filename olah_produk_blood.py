@@ -57,6 +57,7 @@ RECAP_HEADER = ['Product name', 'Product ID', 'Product category', 'GMV', 'Item s
                 'CTOR', 'Videos', 'LIVE streams', 'CTR', 'Product impressions', 'Product clicks', 'Harga rata-rata']
 SCOPES = {'Affiliate': 'Creator', 'Semua channel': 'Total'}
 SHEET_TAB = 'Rekomendasi Produk'
+MODES = ['Tambah data', 'Ganti semua (hapus data lama)']
 SHEET_LABELS = ['Dari tanggal', 'Sampai tanggal', 'Urutkan berdasarkan', 'Penjualan dari']  # B3:E3
 _EPOCH = datetime.date(1899, 12, 30)
 _WRITE_LOCK = threading.Lock()  # kunci sendiri, jadi tidak menahan import brand lain
@@ -213,15 +214,24 @@ def clashes(new, stored):
     return sorted(p for p in stored if p not in new and any(p[0] <= q[1] and q[0] <= p[1] for q in new))
 
 
-def save_rows(service, new, replace_overlap=False):
+def save_rows(service, new, replace_overlap=False, replace_all=False):
     """Simpan ke RAW PRODUCT; periode yang sama diganti. Periode lain yang bertumpuk: ditolak, atau dihapus kalau
-    replace_overlap. Return pesan hasil."""
+    replace_overlap. replace_all: semua data lama dihapus, isinya jadi hanya data baru. Return pesan hasil."""
     ss, sid = service.spreadsheets(), blood_rules.SPREADSHEET_ID
     clean = lambda v: int(v) if isinstance(v, float) and v.is_integer() else v
     with _WRITE_LOCK:
         tabs = tab_props(service)
         values = read_tab(service, TAB) if TAB in tabs else []
-        old, note, requests = _parse_tab(values), '', []
+        note, requests = '', []
+        try:
+            old = _parse_tab(values)
+        except ValueError:
+            if not replace_all:
+                raise
+            old = []  # baris yang tidak terbaca toh ikut dihapus
+        if replace_all and old is not None:
+            gone = sum(any(str(c).strip() for c in r) for r in values[1:])
+            old, note = [], f' Semua data lama dihapus ({gone} baris).' if gone else ''
         if TAB not in tabs:
             reply = ss.batchUpdate(spreadsheetId=sid, body={'requests': [{'addSheet': {'properties': {
                 'title': TAB, 'gridProperties': {'rowCount': 1000, 'columnCount': len(HEADER)}}}}]}).execute()
@@ -424,9 +434,18 @@ def page(st, credentials_file, user, app_log):
         files = st.file_uploader('File laporan produk Blood', type=['xlsx'], accept_multiple_files=True, key=f'op_files_{turn}')
         st.caption('Tanggal dibaca dari baris "Analysis date" di file dan masuk ke kolom Start date & End date. Supaya rentang '
                    'tanggal di rekap bisa bebas, export satu file per hari lalu upload semuanya sekaligus.')
-        replace = st.checkbox('Ganti periode yang bertumpuk', key=f'op_replace_{turn}',
-                              help='Mis. data 1-20 Des sudah ada, lalu mau diganti dengan file harian 1 s/d 20 Des.')
-        if st.button('Simpan ke RAW PRODUCT', type='primary', key='op_save', disabled=not files):
+        replace_all = st.radio('Cara simpan', MODES, key=f'op_mode_{turn}', horizontal=True) == MODES[1]
+        if replace_all:
+            replace = False
+            st.caption(f'Semua isi tab {TAB} dihapus, lalu diisi hanya dengan file yang di-upload sekarang.')
+            sure = st.checkbox('Ya, hapus semua data lama', key=f'op_sure_{turn}')
+        else:
+            sure = True
+            st.caption('Data lama tetap ada. Kalau periodenya sama persis dengan yang sudah tersimpan, periode itu saja yang diganti '
+                       'supaya tidak dobel.')
+            replace = st.checkbox('Ganti periode yang bertumpuk', key=f'op_replace_{turn}',
+                                  help='Mis. data 1-20 Des sudah ada, lalu mau diganti dengan file harian 1 s/d 20 Des.')
+        if st.button('Simpan ke RAW PRODUCT', type='primary', key='op_save', disabled=not files or not sure):
             new = []
             try:
                 with st.spinner('Membaca file...'):
@@ -438,7 +457,7 @@ def page(st, credentials_file, user, app_log):
                                              'Upload salah satu saja.')
                         new += part
                 with st.spinner(f'Menulis ke tab {TAB}...'):
-                    ok, msg = True, save_rows(get_service(cred), new, replace)
+                    ok, msg = True, save_rows(get_service(cred), new, replace, replace_all)
             except Exception as e:
                 ok, msg = False, str(e) if isinstance(e, ValueError) else f'Gagal ({type(e).__name__}): {str(e)[:300]}'
             else:
