@@ -135,6 +135,32 @@ def key(row):
     return row[0], row[1], row[2], row[7]
 
 
+SUM_TEXT_COLS = {'Estimated affiliate partner commission', 'Actual affiliate partner commission'}
+
+
+def rp(n):
+    return 'Rp' + f'{int(round(n)):,}'.replace(',', '.')
+
+
+def merge_same_key(records):
+    """Baris di file yang kuncinya sama (mis. creator/produk/video sama tapi beda campaign) dijumlahkan, bukan dibuang."""
+    merged = {}
+    for r in records:
+        k = key([r[d] for d, _ in TARGET_COLUMNS])
+        if k not in merged:
+            merged[k] = dict(r)
+            continue
+        m = merged[k]
+        for c in NUMBER_COLS - {'Video views', 'Video likes'}:
+            m[c] = (m[c] or 0) + (r[c] or 0)
+        for c in SUM_TEXT_COLS:
+            m[c] = rp(to_number(m[c]) + to_number(r[c]))
+        # views/likes milik video yang sama di tiap campaign: ambil yang terbesar, jangan didobel
+        for c in ('Video views', 'Video likes'):
+            m[c] = max(m[c] or 0, r[c] or 0)
+    return list(merged.values())
+
+
 def get_service():
     creds = service_account.Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
     return build('sheets', 'v4', credentials=creds)
@@ -151,6 +177,11 @@ def main():
     before = len(records)
     records = [r for r in records if r['Affiliate video-attributed GMV'] or r['Affiliate video orders']]
     print(f'{before - len(records)} baris tanpa GMV/order video dilewati.')
+    before = len(records)
+    records = merge_same_key(records)
+    if before != len(records):
+        print(f'{before - len(records)} baris dengan Date + Creator + Product ID + Video ID sama di file '
+              f'(beda campaign) digabung, angkanya dijumlahkan.')
     if not records:
         print('Tidak ada baris untuk ditulis.')
         return
