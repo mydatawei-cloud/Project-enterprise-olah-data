@@ -24,6 +24,7 @@ import cussons_month
 from import_live_streaming_unified import to_number
 from import_raw_tap_unified import col_map_cussons, iter_sheet_rows_streaming
 
+# Menu ini hanya muncul untuk brand Blood.
 PAGE = 'Olah Produk'
 TAB = 'RAW PRODUCT'
 HEADER = ['Date', 'Source', 'Creator', 'Product ID', 'Product name', 'Product category', 'GMV', 'Item sold', 'Orders',
