@@ -3,9 +3,11 @@
 Sumber: satu file laporan produk TikTok ("Product BLOOD 1-20 Des.xlsx"). Isinya total per produk untuk satu periode,
 bukan per hari. Yang disimpan ke tab "RAW PRODUCT" cuma kolom yang dibutuhkan, dari dua kelompok kolom di file:
 "Affiliate" (penjualan lewat creator) dan "All" (semua channel).
-Periode yang sama di-upload ulang = diganti, bukan ditambah.
+Periode yang sama di-upload ulang = diganti. Periode di RAW PRODUCT tidak boleh bertumpuk, supaya bisa dijumlah.
+Rentang tanggal rekap bisa bebas kalau file di-export per hari; tombol "Terapkan ke sheet" mengirim pilihan yang sama
+ke sel filter (B4:E4) tab "Rekomendasi Produk", yang rumusnya membaca RAW PRODUCT.
 
-Satu-satunya tab yang ditulis file ini: RAW PRODUCT. Cek mandiri: python olah_produk_blood.py
+Yang ditulis file ini cuma RAW PRODUCT dan Rekomendasi Produk!B4:E4. Cek mandiri: python olah_produk_blood.py
 """
 
 import datetime
@@ -53,7 +55,9 @@ HEADER = KEYS + list(METRICS)
 LAST_COL = 'AA'  # 27 kolom
 RECAP_HEADER = ['Product name', 'Product ID', 'Product category', 'GMV', 'Item sold', 'Refunds', 'Items refunded', 'Orders',
                 'CTOR', 'Videos', 'LIVE streams', 'CTR', 'Product impressions', 'Product clicks', 'Harga rata-rata']
-SCOPES = {'Affiliate (creator)': 'Creator', 'Semua channel': 'Total'}
+SCOPES = {'Affiliate': 'Creator', 'Semua channel': 'Total'}
+SHEET_TAB = 'Rekomendasi Produk'
+SHEET_LABELS = ['Dari tanggal', 'Sampai tanggal', 'Urutkan berdasarkan', 'Penjualan dari']  # B3:E3
 _EPOCH = datetime.date(1899, 12, 30)
 _WRITE_LOCK = threading.Lock()  # kunci sendiri, jadi tidak menahan import brand lain
 
@@ -204,8 +208,14 @@ def period_of(row):
     return row['Start date'], row['End date']
 
 
-def save_rows(service, new):
-    """Simpan ke RAW PRODUCT; periode yang sama diganti. Return pesan hasil."""
+def clashes(new, stored):
+    """Periode tersimpan yang bertumpuk dengan periode baru, tapi tidak sama persis."""
+    return sorted(p for p in stored if p not in new and any(p[0] <= q[1] and q[0] <= p[1] for q in new))
+
+
+def save_rows(service, new, replace_overlap=False):
+    """Simpan ke RAW PRODUCT; periode yang sama diganti. Periode lain yang bertumpuk: ditolak, atau dihapus kalau
+    replace_overlap. Return pesan hasil."""
     ss, sid = service.spreadsheets(), blood_rules.SPREADSHEET_ID
     clean = lambda v: int(v) if isinstance(v, float) and v.is_integer() else v
     with _WRITE_LOCK:
@@ -226,9 +236,15 @@ def save_rows(service, new):
                 backup = f'{TAB} (lama {n})'
             requests.append({'duplicateSheet': {'sourceSheetId': gid, 'newSheetName': backup}})
             note = f' Isi sebelumnya (format lama) disalin ke tab "{backup}".'
-        periods = {period_of(r) for r in new}
-        replaced = periods & {period_of(r) for r in old or []}
-        rows = [r for r in old or [] if period_of(r) not in periods] + new
+        periods, stored = {period_of(r) for r in new}, {period_of(r) for r in old or []}
+        clash = clashes(periods, stored)
+        if clash and not replace_overlap:
+            raise ValueError(f'Bertumpuk dengan periode yang sudah tersimpan: {", ".join(map(label, clash))}. Tidak ada data yang '
+                             'ditulis. Kalau memang mau diganti dengan file ini, centang "Ganti periode yang bertumpuk".')
+        if clash:
+            note = f' Periode lama yang bertumpuk dihapus: {", ".join(map(label, clash))}.'
+        replaced = periods & stored
+        rows = [r for r in old or [] if period_of(r) not in periods and period_of(r) not in clash] + new
         cats = load_categories(service, tabs)
         for r in rows:
             r['Product category'] = cats.get(r['Product ID']) or category_from_name(r['Product name'])
@@ -258,8 +274,23 @@ def save_rows(service, new):
         ss.values().update(spreadsheetId=sid, range=f"'{TAB}'!A1", valueInputOption='RAW',
                            body={'values': table}).execute(num_retries=5)
         ss.values().clear(spreadsheetId=sid, range=f"'{TAB}'!A{len(table) + 1}:{LAST_COL}").execute(num_retries=5)
-    return (f'Tersimpan di tab {TAB}: {len(new)} produk, periode {", ".join(label(p) for p in sorted(periods))}'
+    shown = [label(p) for p in sorted(periods)]
+    shown = ', '.join(shown) if len(shown) < 4 else f'{len(shown)} periode ({shown[0]} s/d {shown[-1]})'
+    return (f'Tersimpan di tab {TAB}: {len(new)} baris produk, {shown}'
             + (' (data periode yang sama diganti)' if replaced else '') + '.' + note)
+
+
+def apply_to_sheet(service, start, end, sort, scope):
+    """Kirim pilihan filter ke Rekomendasi Produk!B4:E4."""
+    if SHEET_TAB not in tab_props(service):
+        raise ValueError(f'Tab "{SHEET_TAB}" tidak ketemu di sheet Blood.')
+    head = (read_tab(service, SHEET_TAB, 'B3:E3') or [[]])[0]
+    if [str(h).strip() for h in head] != SHEET_LABELS:
+        raise ValueError(f'Susunan filter di tab "{SHEET_TAB}" berubah (B3:E3 harus: {", ".join(SHEET_LABELS)}). '
+                         'Tidak ada yang ditulis.')
+    service.spreadsheets().values().update(
+        spreadsheetId=blood_rules.SPREADSHEET_ID, range=f"'{SHEET_TAB}'!B4", valueInputOption='RAW',
+        body={'values': [[serial(start), serial(end), sort, scope]]}).execute(num_retries=5)
 
 
 def load_categories(service, tabs):
@@ -298,6 +329,25 @@ def overlapping(periods):
     """Dua periode pertama yang tanggalnya bertumpuk, atau None."""
     ps = sorted(periods)
     return next(((x, y) for x, y in zip(ps, ps[1:]) if y[0] <= x[1]), None)
+
+
+def pick(periods, start, end):
+    """(periode yang utuh di dalam rentang, periode yang cuma sebagian masuk, tanggal yang belum ada datanya)."""
+    inside = [p for p in sorted(periods) if start <= p[0] and p[1] <= end]
+    partial = [p for p in sorted(periods) if p not in inside and p[0] <= end and start <= p[1]]
+    days = [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
+    return inside, partial, [d for d in days if not any(a <= d <= b for a, b in inside)]
+
+
+def spans(days):
+    """Tanggal berurutan diringkas: [1,2,3,5] -> '01/12/2026 - 03/12/2026, 05/12/2026'."""
+    out = []
+    for d in days:
+        if out and (d - out[-1][1]).days == 1:
+            out[-1] = (out[-1][0], d)
+        else:
+            out.append((d, d))
+    return ', '.join(map(label, out))
 
 
 def recap(data, periods, scope='Creator', sort='GMV'):
@@ -372,23 +422,29 @@ def page(st, credentials_file, user, app_log):
                     'Hanya kolom yang dibutuhkan yang disimpan.</p>', unsafe_allow_html=True)
         turn = st.session_state.setdefault('op_turn', 0)  # ganti key = kosongkan uploader setelah selesai
         files = st.file_uploader('File laporan produk Blood', type=['xlsx'], accept_multiple_files=True, key=f'op_files_{turn}')
-        st.caption('Periode dibaca dari baris "Analysis date" di file. Upload ulang periode yang sama akan mengganti data lamanya.')
+        st.caption('Tanggal dibaca dari baris "Analysis date" di file dan masuk ke kolom Start date & End date. Supaya rentang '
+                   'tanggal di rekap bisa bebas, export satu file per hari lalu upload semuanya sekaligus.')
+        replace = st.checkbox('Ganti periode yang bertumpuk', key=f'op_replace_{turn}',
+                              help='Mis. data 1-20 Des sudah ada, lalu mau diganti dengan file harian 1 s/d 20 Des.')
         if st.button('Simpan ke RAW PRODUCT', type='primary', key='op_save', disabled=not files):
             new = []
             try:
                 with st.spinner('Membaca file...'):
                     for f in files:
                         part = read_file(f.name, f.getvalue())
-                        if period_of(part[0]) in {period_of(r) for r in new}:
-                            raise ValueError(f'Periode {label(period_of(part[0]))} ada di lebih dari satu file. Upload salah satu saja.')
+                        both = overlapping([period_of(part[0]), *{period_of(r) for r in new}])
+                        if both:
+                            raise ValueError(f'File yang di-upload bertumpuk tanggalnya: {label(both[0])} dan {label(both[1])}. '
+                                             'Upload salah satu saja.')
                         new += part
                 with st.spinner(f'Menulis ke tab {TAB}...'):
-                    ok, msg = True, save_rows(get_service(cred), new)
+                    ok, msg = True, save_rows(get_service(cred), new, replace)
             except Exception as e:
                 ok, msg = False, str(e) if isinstance(e, ValueError) else f'Gagal ({type(e).__name__}): {str(e)[:300]}'
             else:
                 st.session_state.pop('op_data', None)
-                st.session_state.pop('op_periods', None)
+                st.session_state.op_start = min(r['Start date'] for r in new)
+                st.session_state.op_end = max(r['End date'] for r in new)
                 st.session_state.op_turn += 1
             app_log(user, PAGE, ', '.join(f.name for f in files)[:300],
                     ', '.join(label(p) for p in sorted({period_of(r) for r in new})), blood_rules.SPREADSHEET_ID, TAB,
@@ -417,18 +473,38 @@ def page(st, credentials_file, user, app_log):
             banner(f'Tab {TAB} masih berisi format lama. Upload file produk di atas; isi lamanya otomatis disalin ke tab cadangan.'
                    if data['old_format'] else f'Tab {TAB} masih kosong. Upload file produk di atas.')
             return
-        c1, c2, c3 = st.columns([2, 1, 1])
-        chosen = c1.multiselect('Periode', periods, default=periods[:1], format_func=label, key='op_periods',
-                                help='Boleh lebih dari satu, asal tanggalnya tidak bertumpuk.')
-        scope = c2.selectbox('Penjualan dari', list(SCOPES), key='op_scope')
+        st.session_state.setdefault('op_start', periods[0][0])
+        st.session_state.setdefault('op_end', periods[0][1])
+        c1, c2, c3, c4 = st.columns(4)
+        start = c1.date_input('Dari tanggal', format='DD/MM/YYYY', key='op_start')
+        end = c2.date_input('Sampai tanggal', format='DD/MM/YYYY', key='op_end')
         sort = c3.selectbox('Urutkan', ['GMV', 'QTY'], key='op_sort')
-        if not chosen:
-            banner('Pilih minimal satu periode.')
+        scope = c4.selectbox('Penjualan dari', list(SCOPES), key='op_scope')
+        if start > end:
+            banner('"Dari tanggal" harus sebelum "Sampai tanggal".', 'bad')
             return
+        chosen, partial, gaps = pick(periods, start, end)
         clash = overlapping(chosen)
         if clash:
-            banner(f'Periode {label(clash[0])} dan {label(clash[1])} bertumpuk, jadi angkanya akan dobel. Pilih salah satu.', 'bad')
+            banner(f'Periode {label(clash[0])} dan {label(clash[1])} di tab {TAB} bertumpuk, jadi angkanya akan dobel. '
+                   'Hapus salah satu di sheet.', 'bad')
             return
+        if partial:
+            banner(f'Tidak ikut dihitung karena cuma sebagian masuk rentang: {", ".join(map(label, partial))}. File itu isinya total '
+                   'satu periode, tidak bisa dipotong per tanggal.')
+        if gaps:
+            banner(f'Belum ada data untuk {len(gaps)} dari {(end - start).days + 1} hari: {spans(gaps)}.')
+        if not chosen:
+            banner('Tidak ada data di rentang ini. Yang tersimpan: ' + ', '.join(label(p) for p in sorted(periods)[:10])
+                   + (' ...' if len(periods) > 10 else ''))
+            return
+        if st.button(f'Terapkan ke sheet {SHEET_TAB}', key='op_apply',
+                     help='Mengisi tanggal, urutan, dan sumber penjualan ini ke sel kuning di tab itu.'):
+            try:
+                apply_to_sheet(get_service(cred), start, end, sort, scope)
+                banner(f'Tab {SHEET_TAB} sekarang menampilkan {label((start, end))}, {scope}, urut {sort}.', 'ok')
+            except Exception as e:
+                banner(str(e) if isinstance(e, ValueError) else f'Gagal ({type(e).__name__}): {str(e)[:300]}', 'bad')
         rows = recap(data, set(chosen), SCOPES[scope], sort)
         if not rows:
             banner('Tidak ada data produk untuk pilihan ini.')
@@ -445,7 +521,7 @@ def page(st, credentials_file, user, app_log):
             **{h: st.column_config.NumberColumn(format='percent') for h in ('CTR', 'CTOR')}})
         st.caption('CTOR = SKU orders / clicks. Refunds dan Items refunded selalu dari semua channel. Videos dan LIVE streams = '
                    'konten baru creator di periode itu; satu konten bisa memuat beberapa produk, jadi jangan dijumlah.')
-        names = ', '.join(label(p) for p in sorted(chosen))
+        names = label((start, end))
         st.download_button('Download Excel', to_xlsx(rows, f'Blood - Rekap Produk ({names}, {scope})'), key='op_dl',
                            file_name=f'Rekap Produk Blood {names}.xlsx'.replace('/', '-').replace(',', ''))
 
@@ -459,6 +535,9 @@ if __name__ == '__main__':
     assert category_from_name('Pembalut Cooling Blood') == 'Belum dikategorikan'
     p1, p2, p3 = (d(2026, 12, 1), d(2026, 12, 20)), (d(2026, 12, 21), d(2026, 12, 27)), (d(2026, 12, 20), d(2026, 12, 22))
     assert overlapping([p2, p1]) is None and overlapping([p1, p2, p3]) == (p1, p3)
+    assert clashes({p1}, {p1, p2}) == [] and clashes({p3}, {p1, p2}) == [p1, p2]
+    assert pick([p1, p2], d(2026, 12, 1), d(2026, 12, 22)) == ([p1], [p2], [d(2026, 12, 21), d(2026, 12, 22)])
+    assert spans([d(2026, 12, 1), d(2026, 12, 2), d(2026, 12, 4)]) == '01/12/2026 - 02/12/2026, 04/12/2026'
     base = dict.fromkeys(METRICS, 0)
     mk = lambda p, pid, **k: {**base, 'Start date': p[0], 'End date': p[1], 'Product ID': pid, 'Product name': 'Liner', **k}
     demo = dict(categories={}, rows=[
