@@ -35,6 +35,7 @@ PROJECT_DIR = HERE if (HERE / 'import_raw_tap_unified.py').exists() else HERE.pa
 sys.path.insert(0, str(PROJECT_DIR))
 
 import blood_rules
+import brand_name
 import cussons_month
 import cutoff
 import import_raw_tap_unified
@@ -60,7 +61,6 @@ BRANDS = {
     'TANGO': dict(name='Tango', logo='logo-tango.png', logo_h=120, accent='#e31e24',
                   sheet_id=tango_rules.SPREADSHEET_ID),
 }
-ALL_BRAND_WORDS = ('ELLIPS',) + tuple(BRANDS)  # Ellips tidak ada di halaman ini, tapi file-nya tetap harus ditolak
 
 # multi=True: boleh beberapa file harian sekaligus. Live Streaming & Video Bank JANGAN: GMV per ID di sana diambil yang
 # terbesar, bukan dijumlah, jadi file harian bikin GMV kurang.
@@ -256,11 +256,6 @@ def fix_pem(key):
     body = re.sub(r'\\n|\s', '', m.group(2))
     lines = '\n'.join(body[i:i + 64] for i in range(0, len(body), 64))
     return f'-----BEGIN {m.group(1)}-----\n{lines}\n-----END {m.group(1)}-----\n'
-
-
-def detect_brand(filename):
-    low = filename.lower()
-    return next((b for b in ALL_BRAND_WORDS if b.lower() in low), None)
 
 
 def sniff_xlsx(upload):
@@ -584,7 +579,7 @@ def import_page(brand, user):
         mismatch = False
         for upload in uploads:
             prefix = f'{upload.name}: ' if len(uploads) > 1 else ''
-            detected = detect_brand(upload.name)
+            detected = brand_name.detect(upload.name)
             problems = []
             if (detected and detected != brand) or (cfg['auto_brand'] and not detected):
                 problems.append(f'File terdeteksi {detected}, tetapi brand yang dipilih {brand}.' if detected

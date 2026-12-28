@@ -49,6 +49,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import blood_rules
+import brand_name
 import cussons_month
 import cutoff
 import npure_rules
@@ -232,10 +233,9 @@ PROFILES['TANGO'] = dict(PROFILES['BLOOD'], spreadsheet_id=tango_rules.SPREADSHE
 
 
 def detect_brand_from_filename(path):
-    name = Path(path).name.lower()
-    for brand in ('ellips', 'cussons', 'npure', 'blood', 'ouji', 'tango'):
-        if brand in name:
-            return brand.upper()
+    brand = brand_name.detect(Path(path).name)
+    if brand:
+        return brand
     raise ValueError(
         f'Gak bisa deteksi brand dari nama file "{Path(path).name}" -- '
         'pastikan nama filenya mengandung kata "ellips", "cussons", "npure", "blood", "ouji", atau "tango".'
