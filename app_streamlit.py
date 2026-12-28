@@ -15,6 +15,7 @@ import base64
 import calendar
 import contextlib
 import datetime
+import hashlib
 import importlib
 import io
 import re
@@ -37,6 +38,7 @@ import blood_rules
 import cussons_month
 import cutoff
 import import_raw_tap_unified
+import multi_upload
 import npure_rules
 import ouji_rules
 import tango_rules
@@ -60,12 +62,15 @@ BRANDS = {
 }
 ALL_BRAND_WORDS = ('ELLIPS',) + tuple(BRANDS)  # Ellips tidak ada di halaman ini, tapi file-nya tetap harus ditolak
 
+# multi=True: boleh beberapa file harian sekaligus. Live Streaming & Video Bank JANGAN: GMV per ID di sana diambil yang
+# terbesar, bukan dijumlah, jadi file harian bikin GMV kurang.
 IMPORTS = {
     'RAW TAP (GMV)': dict(sub='dari file TAP_GMV', module='import_raw_tap_unified', types=['xlsx'], auto_brand=True, zip_only=True,
+                    multi=True,
                     note='Baris GMV ≠ 0 ditambah di bawah data yang ada, tanpa cek duplikat. Jangan import file '
                          'yang rentang tanggalnya tumpang tindih dengan yang sudah masuk.'),
     'RAW SC (GMV)': dict(sub='dari file SC_GMV', module='import_raw_data_sc_unified', types=['xlsx', 'csv'], auto_brand=True,
-                   zip_only=False,  # modul SC sendiri bisa baca CSV walau namanya .xlsx
+                   multi=True, zip_only=False,  # modul SC sendiri bisa baca CSV walau namanya .xlsx
                    note='Semua order ditambah di bawah data yang ada, tanpa cek duplikat. Jangan import file '
                         'yang rentang tanggalnya tumpang tindih dengan yang sudah masuk.'),
     'Live Streaming': dict(sub='dari file TAP_LS / SC_LS', module='import_live_streaming_unified', types=['xlsx'], auto_brand=False,
@@ -79,7 +84,7 @@ IMPORTS = {
                             'Cussons juga melewati produk pertama yang TIDAK BISA DIAMBIL (tab Product Bank Status); '
                             'brand lain lewat kotak Exclude produk.'),
     'Raw SV TAP': dict(sub='dari file Custom Report video (CSV)', module='import_raw_sv_tap_cussons', types=['csv', 'xlsx'],
-                       auto_brand=False, zip_only=False, only=('CUSSONS',),
+                       auto_brand=False, zip_only=False, only=('CUSSONS',), multi=True,
                        note='Baris dengan GMV / order video ditambah ke tab "Raw SV TAP" (kolom A-T; Kategori Hair Care '
                             'dihitung rumus sheet). Baris yang Date + Creator + Product ID + Video ID-nya sudah ada dilewati.'),
 }
@@ -495,6 +500,26 @@ def run_import(cfg, brand, upload, sheet_name, year, month, box, allow_overlap=F
     return ok and not any(line.startswith('ERROR') for line in log.buf.splitlines()), log.buf
 
 
+def order_uploads(cfg, brand, uploads, sheet_name, year, month, check_overlap):
+    """Urutkan beberapa file dari tanggal isinya. Kembalikan ([(upload, rentang tanggal)], pesan error | None)."""
+    module = importlib.import_module(cfg['module'])
+    module.SOURCE_SHEET_NAME = sheet_name or 'Custom report'
+    items = []
+    for up in uploads:
+        tmp = Path(tempfile.mkdtemp(prefix='cek_'))
+        try:
+            src = tmp / Path(up.name).name
+            src.write_bytes(up.getbuffer())
+            days = multi_upload.file_days(module, brand, str(src), year, month)
+        except Exception as e:
+            return [], f'{up.name} tidak terbaca: {e}'
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        items.append((up.name, hashlib.sha256(up.getbuffer()).digest(), days))
+    order, err = multi_upload.plan(items, check_overlap)
+    return [(uploads[i], multi_upload.span(items[i][2])) for i in order], err
+
+
 def import_page(brand, user):
     page = st.session_state.page
     cfg, b = IMPORTS[page], BRANDS[brand]
@@ -510,7 +535,12 @@ def import_page(brand, user):
         st.markdown(f'<p class="tgt">Tujuan: sheet <b>[INT] {b["name"]}</b> · '
                     f'<a href="https://docs.google.com/spreadsheets/d/{b["sheet_id"]}/edit" target="_blank">buka sheet</a></p>',
                     unsafe_allow_html=True)
-        upload = st.file_uploader('File sumber', type=cfg['types'], key=f'file_{result_key}')
+        multi = cfg.get('multi', False)
+        uploads = st.file_uploader('File sumber (bisa beberapa file sekaligus)' if multi else 'File sumber',
+                                   type=cfg['types'], accept_multiple_files=multi, key=f'file_{result_key}')
+        uploads = uploads if multi else [uploads] if uploads else []
+        if len(uploads) > 1:
+            st.caption(f'{len(uploads)} file dipilih. Diimport satu per satu, otomatis urut dari tanggal paling awal.')
         c1, c2 = st.columns(2)
         year = c1.number_input('Tahun', 2024, 2035, datetime.date.today().year, key=f'year_{result_key}')
         month_name = c2.selectbox('Bulan', MONTHS, index=None, placeholder='Pilih bulan', key=f'month_{result_key}',
@@ -551,16 +581,19 @@ def import_page(brand, user):
                 help='Biasanya import dibatalkan kalau tanggal file sudah ada di sheet (supaya tidak dobel). '
                      'Centang hanya untuk koreksi / backfill.')
 
-        detected = detect_brand(upload.name) if upload else None
-        mismatch = bool(upload) and ((detected and detected != brand) or (cfg['auto_brand'] and not detected))
-        if upload and mismatch:
-            msg = (f'File terdeteksi {detected}, tetapi brand yang dipilih {brand}.' if detected
-                   else f'Nama file harus memuat kata "{brand.lower()}".')
-            st.markdown(f'<div class="banner bad">{msg}</div>', unsafe_allow_html=True)
-        problem = sniff_xlsx(upload) if upload and cfg['zip_only'] else None
-        if problem:
-            st.markdown(f'<div class="banner bad">{problem}</div>', unsafe_allow_html=True)
-        mismatch = mismatch or bool(problem)
+        mismatch = False
+        for upload in uploads:
+            prefix = f'{upload.name}: ' if len(uploads) > 1 else ''
+            detected = detect_brand(upload.name)
+            problems = []
+            if (detected and detected != brand) or (cfg['auto_brand'] and not detected):
+                problems.append(f'File terdeteksi {detected}, tetapi brand yang dipilih {brand}.' if detected
+                                else f'Nama file harus memuat kata "{brand.lower()}".')
+            if cfg['zip_only'] and (problem := sniff_xlsx(upload)):
+                problems.append(problem)
+            for msg in problems:
+                st.markdown(f'<div class="banner bad">{prefix}{msg}</div>', unsafe_allow_html=True)
+            mismatch = mismatch or bool(problems)
         st.markdown(f'<div class="banner">{cfg["note"]}</div>', unsafe_allow_html=True)
 
         month = MONTHS.index(month_name) + 1 if month_name else None
@@ -587,7 +620,7 @@ def import_page(brand, user):
         confirmed = st.checkbox(f'File dan bulan sudah benar, import langsung menulis ke sheet {b["name"]}.',
                                 key=f'ok_{result_key}')
         go = st.button('Jalankan import', type='primary', key=f'go_{result_key}',
-                       disabled=not (upload and month_name and confirmed) or mismatch or bool(tabs_err) or bool(week_err))
+                       disabled=not (uploads and month_name and confirmed) or mismatch or bool(tabs_err) or bool(week_err))
 
     if go:
         if credentials_file() is None:
@@ -597,25 +630,48 @@ def import_page(brand, user):
         if not lock.acquire(blocking=False):
             st.warning('Ada import lain yang sedang berjalan. Tunggu selesai lalu coba lagi.')
             return
+        results = []
         try:
-            with st.status(f'Mengimpor {upload.name}...', expanded=True) as status:
-                ok, text = run_import(cfg, brand, upload, sheet_name.strip(), int(year),
-                                      month, st.empty(), allow_overlap, week_ends, exclude)
-                last_day.clear()
-                status.update(label='Selesai' if ok else 'Gagal, lihat log', state='complete' if ok else 'error')
+            queue, err = [(u, '') for u in uploads], None
+            if len(uploads) > 1:
+                with st.spinner('Mengecek tanggal semua file...'):
+                    queue, err = order_uploads(cfg, brand, uploads, sheet_name.strip(), int(year), month,
+                                               check_overlap=page in ('RAW TAP (GMV)', 'RAW SC (GMV)') and not allow_overlap)
+            if err:
+                results.append((False, 'belum ada data yang ditulis', f'ERROR: {err}'))
+                queue = []
+            for i, (upload, days) in enumerate(queue):
+                name = upload.name + (f' ({days})' if days else '')
+                if results and not results[-1][0]:
+                    # berhenti di file gagal: kalau tanggal sesudahnya terlanjur masuk, file gagal ini ditolak cek cut-off
+                    rest = [u.name for u, _ in queue[i:]]
+                    results.append((False, f'{len(rest)} file tidak dijalankan',
+                                    'File sebelumnya gagal. Setelah dibetulkan, upload lagi file yang gagal dan file ini saja:\n'
+                                    + '\n'.join(rest)))
+                    break
+                count = f' ({i + 1}/{len(queue)})' if len(queue) > 1 else ''
+                with st.status(f'Mengimpor {upload.name}{count}...', expanded=True) as status:
+                    ok, text = run_import(cfg, brand, upload, sheet_name.strip(), int(year),
+                                          month, st.empty(), allow_overlap, week_ends, exclude)
+                    status.update(label=f'{name}: ' + ('selesai' if ok else 'gagal, lihat log'),
+                                  state='complete' if ok else 'error', expanded=not ok)
+                results.append((ok, name, text))
+                st.session_state.results[result_key] = list(results)  # tetap tampil walau halaman terputus di tengah
+                baris, ket, tanggal = summarize(ok, text)
+                app_log(user, f'Import {page}', upload.name, tanggal or f'{month_name} {int(year)}', b['sheet_id'], tab,
+                        baris, ket)
         finally:
+            last_day.clear()
             lock.release()
-        baris, ket, tanggal = summarize(ok, text)
-        app_log(user, f'Import {page}', upload.name, tanggal or f'{month_name} {int(year)}', b['sheet_id'], tab, baris, ket)
-        st.session_state.results[result_key] = (ok, upload.name, text)
+        st.session_state.results[result_key] = results
         st.rerun()
 
     if result_key in st.session_state.results:
-        ok, name, text = st.session_state.results[result_key]
         with st.container(key='result'):
-            st.markdown(f'<div class="banner {"ok" if ok else "bad"}">'
-                        f'{"Selesai" if ok else "Gagal"}: {name}</div>', unsafe_allow_html=True)
-            st.code(text[-30000:] or ' ', language=None)
+            for ok, name, text in st.session_state.results[result_key]:
+                st.markdown(f'<div class="banner {"ok" if ok else "bad"}">'
+                            f'{"Selesai" if ok else "Gagal"}: {name}</div>', unsafe_allow_html=True)
+                st.code(text[-30000:] or ' ', language=None)
 
 
 # ----------------------------------------------------------------- setting ---
